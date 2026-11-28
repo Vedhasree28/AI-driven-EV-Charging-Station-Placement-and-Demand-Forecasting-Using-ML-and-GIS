@@ -13,6 +13,8 @@ import { SidebarProvider, SidebarTrigger } from "@/components/ui/sidebar";
 import { AppSidebar } from "@/components/AppSidebar";
 import { Toaster } from "@/components/ui/sonner";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { useEVData } from "@/hooks/useEVData";
+import { APP_NAME, THEME_STORAGE_KEY } from "@/lib/config";
 
 function NotFoundComponent() {
   return (
@@ -63,10 +65,10 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: "VoltGrid AI — Smart EV Charging Placement & Demand Forecasting" },
+      { title: `${APP_NAME} — Smart EV Charging Placement & Demand Forecasting` },
       { name: "description", content: "AI + GIS platform for EV charging station placement, demand forecasting, and Smart City coverage optimization." },
-      { name: "author", content: "VoltGrid AI" },
-      { property: "og:title", content: "VoltGrid AI — Smart EV Charging Platform" },
+      { name: "author", content: APP_NAME },
+      { property: "og:title", content: `${APP_NAME} — Smart EV Charging Platform` },
       { property: "og:description", content: "AI-driven EV charging station placement and demand forecasting with interactive GIS." },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
@@ -92,7 +94,7 @@ function RootShell({ children }: { children: ReactNode }) {
           dangerouslySetInnerHTML={{
             __html: `
               try {
-                var s = localStorage.getItem('voltgrid-theme');
+                var s = localStorage.getItem('${THEME_STORAGE_KEY}');
                 var d = s ? s === 'dark' : true;
                 if (d) {
                   document.documentElement.classList.add('dark');
@@ -111,6 +113,17 @@ function RootShell({ children }: { children: ReactNode }) {
   );
 }
 
+function HeaderModelInfo() {
+  const { data } = useEVData();
+  return (
+    <div className="hidden items-center gap-2 sm:flex">
+      <span>Model: <span className="text-primary font-medium">{data.modelMetrics.modelName}</span></span>
+      <span>·</span>
+      <span>R² <span className="text-foreground font-medium">{data.modelMetrics.r2Score.toFixed(3)}</span></span>
+    </div>
+  );
+}
+
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   return (
@@ -126,11 +139,7 @@ function RootComponent() {
                 Live · India grid
               </div>
               <div className="ml-auto flex items-center gap-3 text-xs text-muted-foreground">
-                <div className="hidden items-center gap-2 sm:flex">
-                  <span>Model: <span className="text-primary font-medium">XGBoost</span></span>
-                  <span>·</span>
-                  <span>R² <span className="text-foreground font-medium">0.943</span></span>
-                </div>
+                <HeaderModelInfo />
                 <ThemeToggle />
               </div>
             </header>

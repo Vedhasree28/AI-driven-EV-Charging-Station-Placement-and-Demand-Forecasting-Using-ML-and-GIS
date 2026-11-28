@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Search, Navigation, Locate } from "lucide-react";
 import { haversineKm, etaMinutes, gmapsNavUrl } from "@/lib/ev-data";
 import { useEVData } from "@/hooks/useEVData";
+import { MAP_CONFIG } from "@/lib/config";
 
 const EVMap = lazy(() => import("@/components/EVMap").then((m) => ({ default: m.EVMap })));
 
@@ -36,7 +37,7 @@ function MapPage() {
     navigator.geolocation.getCurrentPosition(
       (p) => setUserPos([p.coords.latitude, p.coords.longitude]),
       () => {},
-      { timeout: 5000 },
+      { timeout: MAP_CONFIG.geolocationTimeoutMs },
     );
   }, []);
 

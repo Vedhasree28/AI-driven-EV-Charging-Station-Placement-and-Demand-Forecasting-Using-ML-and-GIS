@@ -29,7 +29,7 @@ export const Route = createFileRoute("/forecasting")({
 });
 
 function Forecasting() {
-  const { data, isLoading, isLive, isRefreshing, lastUpdated, refresh } = useEVData();
+  const { data, isLoading, isLive, isRefreshing, lastUpdated, liveMessage, refresh } = useEVData();
   const [selectedState, setSelectedState] = useState<string>("All");
 
   const stateData = useMemo(() => {
@@ -70,11 +70,11 @@ function Forecasting() {
       stations: data.kpis.totalStations,
       capacityMw: (data.kpis.totalCapacityKw / 1000).toFixed(1),
       evCount: data.kpis.evRegistrations,
-      dailyKwh: Math.round(data.kpis.totalCapacityKw * 3.8),
-      monthlyMwh: Math.round((data.kpis.totalCapacityKw * 3.8 * 30.4) / 1000),
-      peakDemandKw: Math.round(data.kpis.totalCapacityKw * 0.74),
-      peakHour: "17:00 – 21:00",
-      growthPct: 24,
+      dailyKwh: data.national.dailyKwh,
+      monthlyMwh: data.national.monthlyMwh,
+      peakDemandKw: data.national.peakDemandKw,
+      peakHour: data.national.peakHour,
+      growthPct: data.national.growthPct,
     };
   }, [data, selectedState, stateData]);
 
@@ -100,6 +100,7 @@ function Forecasting() {
               lastUpdated={lastUpdated}
               stationFeed={data.live.stationFeed}
               demandModifier={data.live.nationalDemandModifier}
+              message={liveMessage}
               onRefresh={refresh}
             />
             <Select value={selectedState} onValueChange={setSelectedState}>
@@ -165,8 +166,10 @@ function Forecasting() {
           <div className="text-[11px] uppercase tracking-wider text-muted-foreground flex items-center gap-1">
             <ShieldCheck className="h-3 w-3 text-green-400" /> Model Accuracy
           </div>
-          <div className="mt-1 text-lg font-bold text-foreground">R² 0.943</div>
-          <div className="text-[11px] text-muted-foreground">XGBoost Regressor</div>
+          <div className="mt-1 text-lg font-bold text-foreground">R² {data.modelMetrics.r2Score.toFixed(3)}</div>
+          <div className="text-[11px] text-muted-foreground">
+            {data.modelMetrics.modelName} · {data.modelMetrics.validationRows} held-out samples
+          </div>
         </div>
       </div>
 
@@ -371,11 +374,11 @@ function Forecasting() {
                   24-Hour Peak Load & Hourly Curve · {selectedState === "All" ? "National Grid" : selectedState}
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  Hourly charging load profile (kWh) highlighting morning commuter ramp (08:00–10:00) and evening peak window (17:00–21:00)
+                  Hourly charging load profile (kWh) with the peak window derived from the current forecast curve
                 </CardDescription>
               </div>
               <Badge variant="outline" className="border-amber-400/40 text-amber-400">
-                Peak Window: 17:00 – 21:00
+                Peak Window: {metrics?.peakHour}
               </Badge>
             </CardHeader>
             <CardContent className="h-84">
@@ -435,7 +438,7 @@ function Forecasting() {
                   Comparison of projected daily delivered energy (kWh/day) and installed charging sites across Indian states
                 </CardDescription>
               </div>
-              <Badge variant="outline">28 States & UTs</Badge>
+              <Badge variant="outline">{data.kpis.statesCovered} States & UTs</Badge>
             </CardHeader>
             <CardContent className="h-96">
               <ResponsiveContainer>

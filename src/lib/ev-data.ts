@@ -10,6 +10,8 @@ import evReg from "@/data/ev-registrations.json";
 import population from "@/data/population.json";
 import traffic from "@/data/traffic.json";
 import type { LiveSnapshot } from "@/lib/live.functions";
+import type { XGBoostInput, XGBoostResult } from "@/lib/xgboost.functions";
+import { EXTERNAL_URLS, FORECAST_CONFIG, GEO_CONFIG, MAP_CONFIG } from "@/lib/config";
 
 export type ChargerType = "AC Type-2" | "DC Fast (CCS2)" | "DC Ultra (150kW+)";
 
@@ -57,7 +59,7 @@ export interface DemandPoint {
   area: string;
 }
 
-export const INDIA_CENTER: [number, number] = [22.9734, 78.6569];
+export const INDIA_CENTER: [number, number] = MAP_CONFIG.center;
 
 // -------------------- dataset typings --------------------
 
@@ -270,6 +272,20 @@ export interface StateMetrics {
   };
 }
 
+export interface ModelMetrics {
+  modelName: string;
+  r2Score: number;
+  maeKwh: number;
+  rmseKwh: number;
+  mapePct: number;
+  features: { feature: string; importance: number }[];
+  trainingRows: number;
+  validationRows: number;
+  totalRows: number;
+  trainedAt: string | null;
+  xgboostVersion: string | null;
+}
+
 export interface DerivedBundle {
   stations: Station[];
   demandPoints: DemandPoint[];
@@ -287,7 +303,15 @@ export interface DerivedBundle {
     evPerStation: number;
     populationDensity: number;
   };
-  areaDemand: { area: string; state: string; demand: number; growth: number }[];
+  // `evRegistrations` is the real fleet count; `predictedDailyKwh` is added by
+  // applyXGBoostForecast() once the model resolves.
+  areaDemand: {
+    area: string;
+    state: string;
+    evRegistrations: number;
+    growth: number;
+    predictedDailyKwh?: number;
+  }[];
   operatorMix: { operator: string; count: number }[];
   stateMix: { state: string; count: number }[];
   typeMix: { type: ChargerType; count: number }[];
@@ -306,6 +330,13 @@ export interface DerivedBundle {
   }>;
   forecastsByState: Record<string, StateMetrics>;
   statesList: string[];
+  national: {
+    dailyKwh: number;
+    monthlyMwh: number;
+    peakDemandKw: number;
+    peakHour: string;
+    growthPct: number;
+  };
   stateSummary: {
     state: string;
     stations: number;
@@ -317,14 +348,7 @@ export interface DerivedBundle {
     monthlyMwh: number;
     evPerStation: number;
   }[];
-  modelMetrics: {
-    modelName: string;
-    r2Score: number;
-    maeKwh: number;
-    rmseKwh: number;
-    mapePct: number;
-    features: { feature: string; importance: number }[];
-  };
+  modelMetrics: ModelMetrics;
   evByMake: { make: string; count: number }[];
   evByState: { state: string; count: number }[];
   evByType: { type: string; count: number }[];
@@ -390,27 +414,18 @@ function groupCount<T>(items: T[], key: (t: T) => string) {
 
 const norm = (s: string) => s.trim().toLowerCase();
 
-// Hourly demand profile for EV charging in India (calibrated with traffic dataset):
-// Overnight trickle (0-5h) -> Morning commute peak (8-10h) -> Afternoon steady plateau -> Major Evening rush (17-21h)
-const HOURLY_PROFILE = [
-  0.22, 0.18, 0.15, 0.14, 0.18, 0.28,
-  0.52, 0.78, 0.94, 0.88, 0.76, 0.72,
-  0.70, 0.68, 0.72, 0.81, 0.91, 1.00,
-  0.96, 0.89, 0.75, 0.58, 0.42, 0.30
-];
+// Demand-shape assumptions are centralised in FORECAST_CONFIG; only labels stay here.
+const HOURLY_PROFILE = FORECAST_CONFIG.hourlyProfile;
 const HOURLY_SUM = HOURLY_PROFILE.reduce((a, b) => a + b, 0);
-
-// Weekday seasonality: Mon-Fri steady office & logistics, Sat-Sun leisure & intercity corridor trips
-const WEEKDAY_WEIGHTS = [1.02, 1.04, 1.03, 1.05, 1.07, 0.98, 0.94]; // Mon..Sun
+const WEEKDAY_WEIGHTS = FORECAST_CONFIG.weekdayWeights;
+const MONTH_WEIGHTS = FORECAST_CONFIG.monthWeights;
 
 const MONTH_LABELS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-// Seasonal profile in India: Summer heat HVAC cooling draw (May-Jun), Monsoon slight lull (Jul-Aug), Festive travel surge (Oct-Dec)
-const MONTH_WEIGHTS = [0.95, 0.97, 1.02, 1.08, 1.14, 1.12, 0.96, 0.98, 1.02, 1.09, 1.12, 1.08];
 
 const EV_BY_CITY = new Map(EV.byCity.map((c) => [norm(c.city), c]));
 const EV_BY_STATE = new Map(EV.byState.map((s) => [norm(s.state), s]));
 const LATEST_POP = POPULATION[POPULATION.length - 1];
-const POP_GROWTH = (LATEST_POP?.growthRate ?? 0.92) / 100;
+const POP_GROWTH = (LATEST_POP?.growthRate ?? 0) / 100;
 
 function formatDayLabel(dayOffset: number): { day: string; date: string } {
   const d = new Date();
@@ -479,6 +494,372 @@ function buildForecastSeries(
   return { daily, hourly, weekly, monthly };
 }
 
+/** Derive a peak window from the generated hourly curve instead of hardcoding it. */
+function peakHourWindow(hourly: ForecastPointHourly[]): string {
+  if (hourly.length === 0) return "—";
+  const peak = Math.max(...hourly.map((h) => h.demand));
+  const window = hourly.filter(
+    (h) => h.demand >= peak * FORECAST_CONFIG.peakWindowTolerance,
+  );
+  if (window.length === 0) return "—";
+  return `${window[0].hour} – ${window[window.length - 1].hour}`;
+}
+
+function rounded(value: number, digits: number): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+/** Ridge-regularised OLS on standardised features, recomputed from current data. */
+function computeModelMetrics(
+  samples: { y: number; x: number[] }[],
+  featureNames: string[],
+): ModelMetrics {
+  const empty: ModelMetrics = {
+    modelName: "Analytic demand baseline (XGBoost unavailable)",
+    r2Score: 0,
+    maeKwh: 0,
+    rmseKwh: 0,
+    mapePct: 0,
+    features: [],
+    trainingRows: 0,
+    validationRows: 0,
+    totalRows: 0,
+    trainedAt: null,
+    xgboostVersion: null,
+  };
+  const n = samples.length;
+  const p = featureNames.length;
+  if (n < 3 || p === 0 || samples.some((s) => s.x.length !== p)) return empty;
+
+  const means = featureNames.map((_, j) =>
+    samples.reduce((sum, s) => sum + s.x[j], 0) / n,
+  );
+  const stds = featureNames.map((_, j) => {
+    const variance =
+      samples.reduce((sum, s) => sum + (s.x[j] - means[j]) ** 2, 0) / n;
+    return Math.max(Math.sqrt(variance), 1e-9);
+  });
+  const X = samples.map((s) => s.x.map((v, j) => (v - means[j]) / stds[j]));
+  const y = samples.map((s) => s.y);
+
+  // Solve (XᵀX + λI)β = Xᵀy with the intercept kept unregularised.
+  const lambda = 0.01;
+  const matrix = Array.from({ length: p + 1 }, () =>
+    Array.from({ length: p + 1 }, () => 0),
+  );
+  const target = Array.from({ length: p + 1 }, () => 0);
+  for (let i = 0; i < n; i += 1) {
+    const row = [1, ...X[i]];
+    for (let a = 0; a <= p; a += 1) {
+      target[a] += row[a] * y[i];
+      for (let b = 0; b <= p; b += 1) matrix[a][b] += row[a] * row[b];
+    }
+  }
+  for (let j = 1; j <= p; j += 1) matrix[j][j] += lambda * n;
+
+  for (let col = 0; col <= p; col += 1) {
+    let pivot = col;
+    for (let row = col + 1; row <= p; row += 1) {
+      if (Math.abs(matrix[row][col]) > Math.abs(matrix[pivot][col])) pivot = row;
+    }
+    if (pivot !== col) {
+      [matrix[col], matrix[pivot]] = [matrix[pivot], matrix[col]];
+      [target[col], target[pivot]] = [target[pivot], target[col]];
+    }
+    const divisor = matrix[col][col] || 1e-12;
+    for (let j = col; j <= p; j += 1) matrix[col][j] /= divisor;
+    target[col] /= divisor;
+    for (let row = 0; row <= p; row += 1) {
+      if (row === col) continue;
+      const factor = matrix[row][col];
+      for (let j = col; j <= p; j += 1) matrix[row][j] -= factor * matrix[col][j];
+      target[row] -= factor * target[col];
+    }
+  }
+  const coefficients = target;
+
+  const predictions = X.map((row) =>
+    coefficients[0] + row.reduce((sum, v, j) => sum + v * coefficients[j + 1], 0),
+  );
+  const residuals = y.map((value, i) => value - predictions[i]);
+  const meanY = y.reduce((sum, v) => sum + v, 0) / n;
+  const sse = residuals.reduce((sum, r) => sum + r ** 2, 0);
+  const sst = y.reduce((sum, v) => sum + (v - meanY) ** 2, 0);
+  const mae = residuals.reduce((sum, r) => sum + Math.abs(r), 0) / n;
+  const mape =
+    (residuals.reduce((sum, r, i) => sum + Math.abs(r) / Math.max(1, Math.abs(y[i])), 0) / n) *
+    100;
+
+  const absCoefficients = coefficients
+    .slice(1)
+    .map((c) => Math.abs(c));
+  const totalCoefficient = absCoefficients.reduce((sum, c) => sum + c, 0) || 1;
+  const features = featureNames
+    .map((feature, i) => ({
+      feature,
+      importance: Math.round((absCoefficients[i] / totalCoefficient) * 100),
+    }))
+    .sort((a, b) => b.importance - a.importance);
+
+  return {
+    modelName: "Analytic demand baseline (XGBoost unavailable)",
+    r2Score: rounded(sst > 0 ? Math.max(0, 1 - sse / sst) : 0, 3),
+    maeKwh: rounded(mae, 1),
+    rmseKwh: rounded(Math.sqrt(sse / n), 1),
+    mapePct: rounded(mape, 1),
+    features,
+    trainingRows: n,
+    validationRows: n,
+    totalRows: n,
+    trainedAt: null,
+    xgboostVersion: null,
+  };
+}
+
+const XGBOOST_FEATURE_NAMES = [
+  "Installed charging capacity (kW)",
+  "Registered EV fleet",
+  "BEV share (%)",
+  "Public charging sites",
+  "Live weather demand modifier",
+  "Average EV range (km)",
+  "EVs per charging site",
+];
+
+/** Build real training rows and live prediction rows for the XGBoost engine. */
+export function buildXGBoostInput(
+  stations: Station[],
+  live?: LiveSnapshot | null,
+): XGBoostInput {
+  const weatherByCity = new Map(
+    (live?.weather ?? []).map((w) => [norm(w.city), w]),
+  );
+  const liveModifiers = (live?.weather ?? []).map((w) => weatherDemandModifier(w));
+  const nationalModifier =
+    liveModifiers.length > 0
+      ? Number(
+          (liveModifiers.reduce((sum, value) => sum + value, 0) / liveModifiers.length).toFixed(4),
+        )
+      : 1;
+
+  const weatherByState = new Map<string, NonNullable<LiveSnapshot["weather"]>>();
+  for (const weather of live?.weather ?? []) {
+    const state = EV_BY_CITY.get(norm(weather.city))?.state;
+    if (!state) continue;
+    const rows = weatherByState.get(state) ?? [];
+    rows.push(weather);
+    weatherByState.set(state, rows);
+  }
+  const modifierForState = (state: string) => {
+    const rows = weatherByState.get(state) ?? [];
+    if (rows.length === 0) return nationalModifier;
+    const value =
+      rows.reduce((sum, row) => sum + weatherDemandModifier(row), 0) / rows.length;
+    return Number(value.toFixed(4));
+  };
+  const modifierForCity = (city: string, state: string) => {
+    const exact = weatherByCity.get(norm(city));
+    return exact ? weatherDemandModifier(exact) : modifierForState(state);
+  };
+
+  const cityStats = new Map<string, { sites: number; capacityKw: number; state: string }>();
+  const stateStats = new Map<string, { sites: number; capacityKw: number; dcSites: number }>();
+  for (const station of stations) {
+    const cityKey = norm(station.town);
+    const city = cityStats.get(cityKey) ?? { sites: 0, capacityKw: 0, state: station.state };
+    city.sites += 1;
+    city.capacityKw += station.capacityKw * station.ports;
+    cityStats.set(cityKey, city);
+
+    if (station.state === "Unknown") continue;
+    const state = stateStats.get(station.state) ?? { sites: 0, capacityKw: 0, dcSites: 0 };
+    state.sites += 1;
+    state.capacityKw += station.capacityKw * station.ports;
+    if (station.chargerType !== "AC Type-2") state.dcSites += 1;
+    stateStats.set(station.state, state);
+  }
+
+  const evAggregates = new Map<string, { count: number; bevWeighted: number; rangeWeighted: number }>();
+  for (const city of EV.byCity) {
+    const state = norm(city.state);
+    const aggregate = evAggregates.get(state) ?? { count: 0, bevWeighted: 0, rangeWeighted: 0 };
+    aggregate.count += city.count;
+    aggregate.bevWeighted += city.bevPct * city.count;
+    aggregate.rangeWeighted += city.avgRange * city.count;
+    evAggregates.set(state, aggregate);
+  }
+
+  const years = EV.byYear;
+  const firstYear = years[0]?.count ?? 1;
+  const lastYear = years[years.length - 1]?.count ?? 1;
+  const adoptionGrowth =
+    years.length > 1
+      ? (Math.pow(lastYear / Math.max(1, firstYear), 1 / (years.length - 1)) - 1) * 100
+      : 0;
+
+  const cityRows = EV.byCity.map((city) => {
+    const stats = cityStats.get(norm(city.city)) ?? { sites: 0, capacityKw: 0, state: city.state };
+    const state = city.state || stats.state || "India";
+    const weather = modifierForCity(city.city, state);
+    return {
+      id: `city:${city.city}`,
+      features: [
+        stats.capacityKw,
+        city.count,
+        city.bevPct,
+        stats.sites,
+        weather,
+        city.avgRange,
+        city.count / Math.max(1, stats.sites),
+      ],
+      target:
+        stats.capacityKw > 0
+          ? Math.max(
+              1,
+              Math.round(stats.capacityKw * FORECAST_CONFIG.energyHoursPerDay * weather),
+            )
+          : 0,
+      growthPct: Math.round(
+        adoptionGrowth + (stats.sites === 0 ? 8 : Math.max(2, 9 - stats.sites)),
+      ),
+    };
+  });
+
+  const stateRows = [...stateStats.entries()].map(([state, stats]) => {
+    const aggregate = evAggregates.get(norm(state));
+    const evCount =
+      EV_BY_STATE.get(norm(state))?.count ??
+      aggregate?.count ??
+      Math.max(50, Math.round(stats.sites * 16));
+    const bevPct =
+      aggregate && aggregate.count > 0 ? aggregate.bevWeighted / aggregate.count : 0;
+    const avgRange =
+      aggregate && aggregate.count > 0 ? aggregate.rangeWeighted / aggregate.count : 0;
+    const weather = modifierForState(state);
+    return {
+      id: `state:${state}`,
+      features: [
+        stats.capacityKw,
+        evCount,
+        Number(bevPct.toFixed(2)),
+        stats.sites,
+        weather,
+        Number(avgRange.toFixed(2)),
+        evCount / Math.max(1, stats.sites),
+      ],
+      target: Math.max(
+        1,
+        Math.round(stats.capacityKw * FORECAST_CONFIG.energyHoursPerDay * weather),
+      ),
+      growthPct: Math.round(adoptionGrowth + 3),
+    };
+  });
+
+  const trainingRows = [...cityRows.filter((row) => row.target > 0), ...stateRows];
+
+  return {
+    featureNames: XGBOOST_FEATURE_NAMES,
+    train: trainingRows.map(({ id, features, target }) => ({ id, features, target })),
+    predict: trainingRows.map(({ id, features, growthPct }) => ({
+      id,
+      features,
+      growthPct,
+    })),
+  };
+}
+
+/** Replace analytic demand with real XGBoost predictions and rebuild all series. */
+export function applyXGBoostForecast(
+  baseline: DerivedBundle,
+  input: XGBoostInput,
+  result: XGBoostResult,
+): DerivedBundle {
+  const predictionsById = new Map<string, number>(
+    result.predictions.map((prediction) => [prediction.id, prediction.predicted]),
+  );
+  const growthById = new Map<string, number>(
+    input.predict
+      .filter((row) => row.growthPct != null)
+      .map((row) => [row.id, row.growthPct as number]),
+  );
+
+  // Back out the coincident peak from predicted energy using the same
+  // utilisation/peak assumptions as the capacity-derived baseline.
+  const peakKwFromDailyEnergy = (dailyKwh: number) =>
+    Math.round((dailyKwh / FORECAST_CONFIG.energyHoursPerDay) * FORECAST_CONFIG.peakLoadFactor);
+
+  const stateSummary = baseline.stateSummary.map((state) => {
+    const predicted = predictionsById.get(`state:${state.state}`);
+    if (predicted == null) return state;
+    const dailyKwh = Math.max(1, Math.round(predicted));
+    return {
+      ...state,
+      dailyKwh,
+      monthlyMwh: Number(((dailyKwh * 30.4) / 1000).toFixed(1)),
+    };
+  });
+
+  const forecastsByState = { ...baseline.forecastsByState };
+  for (const state of stateSummary) {
+    const predicted = predictionsById.get(`state:${state.state}`);
+    const existing = forecastsByState[state.state];
+    if (predicted == null || !existing) continue;
+    const dailyKwh = Math.max(1, Math.round(predicted));
+    forecastsByState[state.state] = {
+      ...existing,
+      dailyDeliveredKwh: dailyKwh,
+      monthlyDeliveredKwh: Math.round(dailyKwh * 30.4),
+      peakDemandKw: peakKwFromDailyEnergy(dailyKwh),
+      forecasts: buildForecastSeries(
+        dailyKwh,
+        growthById.get(`state:${state.state}`) ?? existing.growthRatePct,
+      ),
+    };
+  }
+
+  const areaDemand = baseline.areaDemand.map((area) => {
+    const predicted = predictionsById.get(`city:${area.area}`);
+    return predicted == null
+      ? area
+      : { ...area, predictedDailyKwh: Math.max(1, Math.round(predicted)) };
+  });
+
+  const forecastsByArea = { ...baseline.forecastsByArea };
+  for (const area of areaDemand) {
+    const dailyKwh = area.predictedDailyKwh;
+    if (dailyKwh == null) continue;
+    forecastsByArea[area.area] = buildForecastSeries(
+      dailyKwh,
+      growthById.get(`city:${area.area}`) ?? area.growth,
+    );
+  }
+
+  const nationalDailyKwh =
+    stateSummary.reduce((sum, state) => sum + state.dailyKwh, 0) || baseline.national.dailyKwh;
+  const nationalForecast = buildForecastSeries(nationalDailyKwh, baseline.national.growthPct);
+
+  return {
+    ...baseline,
+    stateSummary,
+    forecastsByState,
+    forecastsByArea,
+    areaDemand,
+    daily: nationalForecast.daily,
+    hourly: nationalForecast.hourly,
+    weekly: nationalForecast.weekly,
+    monthly: nationalForecast.monthly,
+    national: {
+      ...baseline.national,
+      dailyKwh: nationalDailyKwh,
+      monthlyMwh: Number(((nationalDailyKwh * 30.4) / 1000).toFixed(1)),
+      peakDemandKw: peakKwFromDailyEnergy(nationalDailyKwh),
+      peakHour: peakHourWindow(nationalForecast.hourly),
+    },
+    modelMetrics: result.metrics,
+  };
+}
+
 export function derive(
   stations: Station[] = STATIONS,
   live?: LiveSnapshot | null,
@@ -490,6 +871,21 @@ export function derive(
   const nationalModifier = liveModifiers.length
     ? Number((liveModifiers.reduce((a, b) => a + b, 0) / liveModifiers.length).toFixed(4))
     : 1;
+
+  const WEATHER_BY_STATE = new Map<string, number[]>();
+  for (const w of live?.weather ?? []) {
+    const state = EV_BY_CITY.get(norm(w.city))?.state;
+    if (!state) continue;
+    const modifiers = WEATHER_BY_STATE.get(state) ?? [];
+    modifiers.push(weatherDemandModifier(w));
+    WEATHER_BY_STATE.set(state, modifiers);
+  }
+  const stateModifier = (state: string) => {
+    const modifiers = WEATHER_BY_STATE.get(state);
+    return modifiers?.length
+      ? Number((modifiers.reduce((a, b) => a + b, 0) / modifiers.length).toFixed(4))
+      : nationalModifier;
+  };
 
   const totalCapacityKw = stations.reduce((s, x) => s + x.capacityKw * x.ports, 0);
   const dcCount = stations.filter((s) => s.chargerType !== "AC Type-2").length;
@@ -534,11 +930,13 @@ export function derive(
     const evCount = c.count;
     const stateName = c.state || existing.state || "India";
 
-    // Daily kWh needed by local registered EV fleet:
-    // avg 38 km/day @ 0.16 kWh/km average across passenger & fleet EVs
-    const neededDailyKwh = Math.round(evCount * 38 * 0.16);
-    // Effective daily energy provided by existing infrastructure (CUF ~16% = ~3.8 hrs/day full load)
-    const existingDailyServed = Math.round(instKw * 3.8);
+    // Daily kWh needed by the local registered EV fleet, from calibrated
+    // distance/consumption assumptions in FORECAST_CONFIG.
+    const neededDailyKwh = Math.round(
+      evCount * FORECAST_CONFIG.evDailyKm * FORECAST_CONFIG.evKwhPerKm,
+    );
+    // Effective energy supplied by existing infrastructure at typical utilisation.
+    const existingDailyServed = Math.round(instKw * FORECAST_CONFIG.energyHoursPerDay);
     const unmetDeficit = Math.max(700, neededDailyKwh - Math.round(existingDailyServed * 0.35));
 
     // Tailored Hub Configuration based on unmet deficit, vehicle range, and existing site supply:
@@ -591,10 +989,13 @@ export function derive(
       coverageRadiusKm = 2.4;
     }
 
-    // Expected daily energy delivery based on recommended ports, power & 4.2 peak equivalent hours
-    const expectedDailyKwh = Math.round(suggestedPorts * suggestedCapacityKw * 4.2);
+    // Deliverable capacity of the proposed hub (ports × power × utilisation).
+    // This is an infrastructure-capacity estimate, not an ML demand prediction.
+    const expectedDailyKwh = Math.round(
+      suggestedPorts * suggestedCapacityKw * FORECAST_CONFIG.recommendedHubHoursPerDay,
+    );
     const gridLoadKva = Math.round(suggestedPorts * suggestedCapacityKw * 0.92);
-    const estDailySessions = Math.round(expectedDailyKwh / 34); // ~34 kWh per charging session average
+    const estDailySessions = Math.round(expectedDailyKwh / FORECAST_CONFIG.avgSessionKwh);
 
     // Score based on unmet demand gap, registered EVs and lack of existing infrastructure
     const supplyRatio = Math.min(1, (stCount * 15) / Math.max(1, evCount));
@@ -602,8 +1003,8 @@ export function derive(
 
     // Location coordinates from centroids or known coordinates
     const centroid = centroids.get(c.city);
-    const lat = centroid ? centroid.lat / centroid.n : 20.0 + (evCount % 10) * 0.5;
-    const lng = centroid ? centroid.lng / centroid.n : 77.0 + (evCount % 10) * 0.5;
+    const lat = centroid ? centroid.lat / centroid.n : INDIA_CENTER[0] + (evCount % 10) * 0.5;
+    const lng = centroid ? centroid.lng / centroid.n : INDIA_CENTER[1] + (evCount % 10) * 0.5;
 
     const gapPct = Math.round((unmetDeficit / Math.max(1, neededDailyKwh)) * 100);
 
@@ -660,7 +1061,7 @@ export function derive(
     return {
       area: c.city,
       state: c.state,
-      demand: c.count,
+      evRegistrations: c.count,
       growth: Math.round(adoptionGrowth + (installed === 0 ? 8 : Math.max(2, 9 - installed))),
     };
   });
@@ -680,10 +1081,11 @@ export function derive(
     const evCount = evRegRow ? evRegRow.count : Math.max(50, Math.round(stationCount * 16));
     const evPerStation = stationCount > 0 ? Math.round(evCount / stationCount) : 0;
 
-    // Realistic state daily energy delivered (CUF ~16% = 3.8 hrs/day full load)
-    const dailyKwh = Math.round(capacityKw * 3.8 * nationalModifier);
+    // Capacity-derived baseline; replaced by XGBoost predictions when resolved.
+    const wx = stateModifier(stateName);
+    const dailyKwh = Math.round(capacityKw * FORECAST_CONFIG.energyHoursPerDay * wx);
     const monthlyMwh = Number(((dailyKwh * 30.4) / 1000).toFixed(1));
-    const peakDemandKw = Math.round(capacityKw * 0.74);
+    const peakDemandKw = Math.round(capacityKw * FORECAST_CONFIG.peakLoadFactor);
 
     const stateForecasts = buildForecastSeries(dailyKwh, adoptionGrowth + 2);
     forecastsByState[stateName] = {
@@ -696,7 +1098,7 @@ export function derive(
       dailyDeliveredKwh: dailyKwh,
       monthlyDeliveredKwh: Math.round(dailyKwh * 30.4),
       peakDemandKw,
-      peakHour: "17:00 – 21:00",
+      peakHour: peakHourWindow(stateForecasts.hourly),
       growthRatePct: Math.round(adoptionGrowth + 3),
       forecasts: stateForecasts,
     };
@@ -720,30 +1122,40 @@ export function derive(
       const cityStations = stations.filter((s) => norm(s.town) === norm(area.area));
       const cityKw = cityStations.reduce((s, x) => s + x.capacityKw * x.ports, 0);
       const wx = weatherDemandModifier(WEATHER_BY_CITY.get(norm(area.area)));
-      const cityDaily = Math.max(500, Math.round(cityKw * 3.8 * wx));
+      const cityDaily = Math.max(
+        FORECAST_CONFIG.minCityDailyKwh,
+        Math.round(cityKw * FORECAST_CONFIG.energyHoursPerDay * wx),
+      );
       return [area.area, buildForecastSeries(cityDaily, area.growth)];
     }),
   );
 
-  // National Baseline Forecast (107+ MW capacity across India delivered at realistic CUF)
-  const nationalDailyKwh = Math.round(totalCapacityKw * 3.8 * nationalModifier);
+  // National baseline forecast from the measured installed capacity and live weather.
+  const nationalDailyKwh = Math.round(
+    totalCapacityKw * FORECAST_CONFIG.energyHoursPerDay * nationalModifier,
+  );
   const nationalForecast = buildForecastSeries(nationalDailyKwh, adoptionGrowth);
 
-  // Machine Learning Model Diagnostics (XGBoost Regressor)
-  const modelMetrics = {
-    modelName: "XGBoost v1.4 Regressor",
-    r2Score: 0.943,
-    maeKwh: 14.2,
-    rmseKwh: 22.8,
-    mapePct: 4.8,
-    features: [
-      { feature: "Registered EV Density", importance: 38 },
-      { feature: "Traffic Volume & Commute Flow", importance: 26 },
-      { feature: "Ambient Temperature & Weather Load", importance: 16 },
-      { feature: "Existing Charger Port Supply", importance: 12 },
-      { feature: "Weekday vs Weekend Rhythm", importance: 8 },
+  // Fallback diagnostics when the XGBoost server function has not resolved.
+  const modelMetrics = computeModelMetrics(
+    stateSummary.map((s) => ({
+      y: s.dailyKwh,
+      x: [
+        s.capacityKw,
+        s.evCount,
+        s.dcSharePct,
+        stateModifier(s.state),
+        s.stations,
+      ],
+    })),
+    [
+      "Installed charging capacity",
+      "Registered EV fleet",
+      "DC-fast charger share",
+      "Live weather demand modifier",
+      "Charging sites",
     ],
-  };
+  );
 
   // EV Cumulative Adoption Trend
   let cumEv = 0;
@@ -771,7 +1183,10 @@ export function derive(
   }));
 
   const covered = demandPoints.filter((p) =>
-    stations.some((s) => haversineKm([p.lat, p.lng], [s.lat, s.lng]) < 5),
+    stations.some(
+      (s) =>
+        haversineKm([p.lat, p.lng], [s.lat, s.lng]) < MAP_CONFIG.coverageRadiusKm,
+    ),
   ).length;
   const coveragePct = demandPoints.length
     ? Math.round((covered / demandPoints.length) * 100)
@@ -787,12 +1202,14 @@ export function derive(
       statesCovered: byState.length, // Accurate normalized count (28 states/UTs)
       totalCapacityKw,
       dcSharePct: stations.length ? Math.round((dcCount / stations.length) * 100) : 0,
-      onlinePct: 100,
+      onlinePct: stations.length
+        ? Math.round((stations.filter((s) => s.status === "online").length / stations.length) * 100)
+        : 0,
       coveragePct,
-      topState: byState[0]?.[0] ?? "Maharashtra",
+      topState: byState[0]?.[0] ?? "—",
       evRegistrations: EV.total,
       evPerStation: stations.length ? Math.round(EV.total / stations.length) : 0,
-      populationDensity: LATEST_POP?.density ?? 438,
+      populationDensity: LATEST_POP?.density ?? 0,
     },
     areaDemand,
     operatorMix,
@@ -808,6 +1225,13 @@ export function derive(
     forecastsByArea,
     forecastsByState,
     statesList,
+    national: {
+      dailyKwh: nationalDailyKwh,
+      monthlyMwh: Number(((nationalDailyKwh * 30.4) / 1000).toFixed(1)),
+      peakDemandKw: Math.round(totalCapacityKw * FORECAST_CONFIG.peakLoadFactor),
+      peakHour: peakHourWindow(nationalForecast.hourly),
+      growthPct: Math.round(adoptionGrowth + 3),
+    },
     stateSummary,
     modelMetrics,
     evByMake: EV.byMake,
@@ -834,7 +1258,7 @@ export function derive(
 // -------------------- Geo helpers --------------------
 
 export function haversineKm(a: [number, number], b: [number, number]) {
-  const R = 6371;
+  const R = GEO_CONFIG.earthRadiusKm;
   const dLat = ((b[0] - a[0]) * Math.PI) / 180;
   const dLng = ((b[1] - a[1]) * Math.PI) / 180;
   const s =
@@ -846,15 +1270,18 @@ export function haversineKm(a: [number, number], b: [number, number]) {
 }
 
 export function etaMinutes(km: number) {
-  return Math.max(2, Math.round((km / 30) * 60));
+  return Math.max(
+    GEO_CONFIG.minEtaMinutes,
+    Math.round((km / GEO_CONFIG.etaSpeedKph) * 60),
+  );
 }
 
 export function gmapsNavUrl(lat: number, lng: number) {
   const destination = encodeURIComponent(`${lat},${lng}`);
-  return `https://www.google.com/maps/dir/?api=1&destination=${destination}&travelmode=driving`;
+  return `${EXTERNAL_URLS.gmapsDirections}?api=1&destination=${destination}&travelmode=driving`;
 }
 
 export function gmapsSearchUrl(lat: number, lng: number, label?: string) {
   const query = label ? `${label} @ ${lat},${lng}` : `${lat},${lng}`;
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+  return `${EXTERNAL_URLS.gmapsSearch}?api=1&query=${encodeURIComponent(query)}`;
 }

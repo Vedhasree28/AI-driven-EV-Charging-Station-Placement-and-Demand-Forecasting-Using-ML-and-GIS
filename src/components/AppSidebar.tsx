@@ -21,6 +21,7 @@ import {
   SidebarFooter,
   useSidebar,
 } from "@/components/ui/sidebar";
+import { useEVData } from "@/hooks/useEVData";
 
 const nav = [
   { title: "Dashboard", url: "/", icon: LayoutDashboard },
@@ -32,6 +33,7 @@ const nav = [
 ];
 
 export function AppSidebar() {
+  const { data } = useEVData();
   const { state } = useSidebar();
   const collapsed = state === "collapsed";
   const pathname = useRouterState({ select: (s) => s.location.pathname });
@@ -78,7 +80,7 @@ export function AppSidebar() {
       <SidebarFooter className="border-t border-sidebar-border">
         {!collapsed && (
           <div className="px-2 py-2 text-[11px] text-muted-foreground">
-            Model: <span className="text-primary">XGBoost v1.4</span> · R² 0.943
+            Model: <span className="text-primary">{data.modelMetrics.modelName}</span> · R² {data.modelMetrics.r2Score.toFixed(3)}
           </div>
         )}
       </SidebarFooter>

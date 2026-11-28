@@ -8,6 +8,7 @@ export function LiveStatus({
   lastUpdated,
   stationFeed,
   demandModifier,
+  message,
   onRefresh,
 }: {
   isLive: boolean;
@@ -15,6 +16,7 @@ export function LiveStatus({
   lastUpdated: string | null;
   stationFeed: "live" | "unavailable" | "off";
   demandModifier: number;
+  message?: string | null;
   onRefresh: () => void;
 }) {
   const time = lastUpdated
@@ -58,6 +60,12 @@ export function LiveStatus({
         <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
         Refresh
       </Button>
+
+      {message && stationFeed !== "live" && (
+        <p className="w-full text-[11px] text-muted-foreground" role="status">
+          {message}
+        </p>
+      )}
     </div>
   );
 }

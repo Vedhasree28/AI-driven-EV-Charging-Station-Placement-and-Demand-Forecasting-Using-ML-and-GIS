@@ -96,21 +96,30 @@ results:
   Supporting profiles                 Traffic, weather, population, and
                                       energy-related profiles
 
-  Forecasting model                   XGBoost Regressor
+  Forecasting model                   XGBoost 3.4.1 gradient-boosted tree
+                                       regressor (WASM), fitted on the
+                                       historical station/EV baseline with
+                                       current weather and applied to the live
+                                       station snapshot at runtime
 
-  Coefficient of determination (R²)   0.943
+  Training features                   Charger capacity, EV registrations,
+                                       BEV share, charging sites, live weather
+                                       modifier, EV range, EVs per site
 
-  Mean Absolute Error (MAE)           14.2 kWh
-
-  Root Mean Squared Error (RMSE)      22.8 kWh
-
-  Mean Absolute Percentage Error      4.8%
-  (MAPE)                              
+  Diagnostics                         Out-of-sample R², MAE, RMSE and MAPE
+                                       plus gain-based feature importance
+                                       computed by XGBoost from the current
+                                       station, EV and live weather data
   -----------------------------------------------------------------------
 
-*These are the metrics and dataset counts documented for this project.
-They should be interpreted in the context of the dataset, evaluation
-method, and assumptions used by the implementation.*
+*Dataset counts reflect the bundled historical data. A server function fits
+XGBoost on the historical station/EV baseline using current weather, then
+predicts against the live station snapshot, so demand forecasts and diagnostics
+change with the current snapshot. The bundled data contains no metered
+charging-session outcomes, so the regression target is delivered-energy demand
+derived from real station capacity, EV registration, and weather data. Hub energy
+figures on placement views are capacity estimates from ports × power ×
+utilisation, not model predictions.*
 
 ## Technology Stack
 
@@ -130,13 +139,13 @@ method, and assumptions used by the implementation.*
 
   GIS mapping                         Leaflet, React-Leaflet
 
-  Basemaps                            CARTO, OpenStreetMap
+  Basemaps                            OpenStreetMap
 
   Data and application logic          JSON datasets, TanStack Query,
                                       TypeScript
 
-  Forecasting                         XGBoost Regressor (as documented by
-                                      the project)
+  Forecasting                         XGBoost 3.4.1 gradient-boosted trees
+                                      via @wlearn/xgboost (WASM, server-side)
 
   Hosting                             Render
   -----------------------------------------------------------------------
@@ -244,14 +253,16 @@ Use the following settings when configuring the Render web service:
 Configure these environment variables if required by the project's
 Nitro/Render setup:
 
-  Key              Value
-  ---------------- --------------
-  `NITRO_PRESET`   `render-com`
-  `HOST`           `0.0.0.0`
+  Key                      Value
+  ------------------------ --------------------------------
+  `NITRO_PRESET`           `render-com`
+  `HOST`                   `0.0.0.0`
+  `OPENCHARGEMAP_API_KEY`  Optional; enables the live station feed
 
-Render provides the service port through its runtime environment. The
-application should listen on the port supplied by the hosting
-environment.
+Without `OPENCHARGEMAP_API_KEY`, the application falls back to the bundled
+historical station dataset and explains this in the live-status bar. Render
+provides the service port through its runtime environment. The application
+should listen on the port supplied by the hosting environment.
 
 ## Project Structure
 
@@ -270,6 +281,11 @@ environment.
 │   ├── data/                 # EV, station, population, and traffic datasets
 │   ├── hooks/                # Data-fetching hooks
 │   ├── lib/                  # Data transformations and application logic
+│   │   ├── config.ts         # Centralized URLs, timeouts, map and ML settings
+│   │   ├── ev-data.ts        # Derived metrics, forecasts, XGBoost feature mapping
+│   │   ├── live.functions.ts # Open-Meteo / OpenChargeMap server function
+│   │   └── xgboost.functions.ts # Server-side XGBoost training and prediction
+│   ├── types/                # Ambient typings for the XGBoost WASM package
 │   ├── routes/               # File-based application routes
 │   └── styles.css            # Global styles and theme tokens
 ├── package.json
@@ -309,9 +325,10 @@ environment.
 
 -   Forecasts and placement scores are decision-support outputs; they
     are not guarantees of future demand or site suitability.
--   The project includes a synthetic live telemetry simulation, as
-    described in its application documentation. It should not be
-    interpreted as a live feed from electricity-grid operators.
+-   Live inputs come from Open-Meteo weather and, when
+    `OPENCHARGEMAP_API_KEY` is configured, OpenChargeMap station data.
+    They are planning inputs, not a live feed from electricity-grid
+    operators or metered charging sessions.
 -   Map display depends on access to the configured external map-tile
     providers.
 -   Dataset coverage and quality affect the interpretation of forecasts

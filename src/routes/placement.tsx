@@ -168,7 +168,7 @@ function Placement() {
                 </div>
 
                 <div className="mt-2.5 flex items-center justify-between text-xs text-muted-foreground">
-                  <span>Expected: <span className="font-semibold text-foreground">{r.expectedDailyKwh.toLocaleString()} kWh/day</span></span>
+                  <span>Capacity (est.): <span className="font-semibold text-foreground">{r.expectedDailyKwh.toLocaleString()} kWh/day</span></span>
                   <span className="font-bold text-primary">{r.score}/100</span>
                 </div>
                 <Progress value={r.score} className="mt-1 h-1.5" />
@@ -210,7 +210,7 @@ function Placement() {
                 {/* 4 Key Performance Metrics */}
                 <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
                   <Stat label="AI Optimization Score" value={`${selected.score}/100`} hint="Multi-factor ranking" />
-                  <Stat label="Expected Daily Energy" value={`${selected.expectedDailyKwh.toLocaleString()} kWh`} hint="Daily delivered load" />
+                  <Stat label="Hub Daily Capacity" value={`${selected.expectedDailyKwh.toLocaleString()} kWh`} hint="Ports × power × utilisation" />
                   <Stat label="Est. Daily Sessions" value={`~${selected.estDailySessions} sessions`} hint="Vehicle throughput" />
                   <Stat label="Coverage Radius" value={`${selected.coverageRadiusKm} km`} hint="Optimal catchment zone" />
                 </div>

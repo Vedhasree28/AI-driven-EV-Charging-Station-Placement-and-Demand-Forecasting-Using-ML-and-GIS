@@ -30,7 +30,7 @@ export const Route = createFileRoute("/")({
 });
 
 function Dashboard() {
-  const { data, isLoading, error, isLive, isRefreshing, lastUpdated, refresh } = useEVData();
+  const { data, isLoading, error, isLive, isRefreshing, lastUpdated, liveMessage, refresh } = useEVData();
   const [selectedState, setSelectedState] = useState<string>("All");
 
   const stateData = useMemo(() => {
@@ -79,6 +79,7 @@ function Dashboard() {
               lastUpdated={lastUpdated}
               stationFeed={data?.live.stationFeed ?? "off"}
               demandModifier={data?.live.nationalDemandModifier ?? 1}
+              message={liveMessage}
               onRefresh={refresh}
             />
             {data && (
@@ -112,12 +113,18 @@ function Dashboard() {
           <>
             <StatCard label="Public Stations (India)" value={fmt(data?.kpis.totalStations)} hint="National geocoded network" icon={MapPin} accent="primary" />
             <StatCard label="Verified Operators" value={fmt(data?.kpis.operators)} hint="Unique network brands" icon={Zap} accent="info" />
-            <StatCard label="States & UTs Covered" value={fmt(data?.kpis.statesCovered)} hint="Out of 36 Indian States/UTs" icon={Target} accent="success" />
+            <StatCard label="States & UTs Covered" value={fmt(data?.kpis.statesCovered)} hint="Covered in live network" icon={Target} accent="success" />
             <StatCard label="Installed Capacity" value={data ? `${(data.kpis.totalCapacityKw / 1000).toFixed(1)} MW` : "—"} hint="Total sum of port × kW" icon={TrendingUp} accent="accent" />
             <StatCard label="DC-Fast Share" value={data ? `${data.kpis.dcSharePct}%` : "—"} hint="≥ 25 kW fast chargers" icon={Sparkles} accent="warning" />
             <StatCard label="Operational Sites" value={data ? `${data.kpis.onlinePct}%` : "—"} hint="Active network availability" icon={Activity} accent="primary" />
             <StatCard label="Urban Coverage (5km)" value={data ? `${data.kpis.coveragePct}%` : "—"} hint="Top demand municipal hubs" icon={Gauge} accent="info" />
-            <StatCard label="Top State" value={data?.kpis.topState ?? "Maharashtra"} hint={`${data?.forecastsByState["Maharashtra"]?.stationCount ?? 261} stations`} icon={LineChart} accent="accent" />
+            <StatCard
+              label="Top State"
+              value={data?.kpis.topState ?? "—"}
+              hint={`${data ? data.forecastsByState[data.kpis.topState]?.stationCount ?? 0 : 0} stations`}
+              icon={LineChart}
+              accent="accent"
+            />
           </>
         ) : (
           <>
@@ -127,7 +134,7 @@ function Dashboard() {
             <StatCard label="Daily Delivered Energy" value={stateData ? `${stateData.dailyDeliveredKwh.toLocaleString()} kWh` : "—"} hint="Projected daily usage" icon={Activity} accent="success" />
             <StatCard label="DC Fast Share" value={stateData ? `${stateData.dcSharePct}%` : "—"} hint="Fast charging ratio" icon={Sparkles} accent="warning" />
             <StatCard label="EVs per Charger" value={fmt(stateData?.evPerStation)} hint="Adoption pressure" icon={Gauge} accent="primary" />
-            <StatCard label="Peak Hour Window" value={stateData?.peakHour ?? "17:00 – 21:00"} hint="Max grid power demand" icon={Target} accent="accent" />
+            <StatCard label="Peak Hour Window" value={stateData?.peakHour ?? data?.national.peakHour ?? "—"} hint="Max grid power demand" icon={Target} accent="accent" />
             <StatCard label="Peak Load Demand" value={stateData ? `${stateData.peakDemandKw.toLocaleString()} kW` : "—"} hint="Coincident peak load" icon={LineChart} accent="info" />
           </>
         )}
@@ -147,7 +154,7 @@ function Dashboard() {
             </div>
             <div className="flex items-center gap-2">
               <Badge variant="outline" className="text-xs border-primary/40 text-primary">
-                Model: XGBoost (R² 0.943)
+                {data ? `Model: ${data.modelMetrics.modelName} (R² ${data.modelMetrics.r2Score.toFixed(3)})` : "Training XGBoost model…"}
               </Badge>
               {selectedState !== "All" && (
                 <button
@@ -337,10 +344,10 @@ function Dashboard() {
             <div>
               <CardTitle className="text-base">State-Wise EV Infrastructure & Demand Breakdown</CardTitle>
               <CardDescription className="text-xs">
-                Comprehensive state comparison across all 28 covered States and Union Territories
+                Comprehensive state comparison across {data?.kpis.statesCovered ?? 0} covered States and Union Territories
               </CardDescription>
             </div>
-            <Badge variant="outline" className="text-xs">28 States / UTs Geocoded</Badge>
+            <Badge variant="outline" className="text-xs">{data?.kpis.statesCovered ?? 0} States / UTs Geocoded</Badge>
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
@@ -399,7 +406,7 @@ function Dashboard() {
         <Card className="xl:col-span-2 border-border/60 bg-card/60 overflow-hidden">
           <CardHeader className="flex-row items-center justify-between">
             <CardTitle className="text-base">GIS Heatmap Preview</CardTitle>
-            <Badge variant="outline" className="text-xs">India · 28 States & UTs</Badge>
+            <Badge variant="outline" className="text-xs">India · {data?.kpis.statesCovered ?? 0} States & UTs</Badge>
           </CardHeader>
           <CardContent className="p-0">
             <div className="h-[380px] w-full">
@@ -428,7 +435,7 @@ function Dashboard() {
                   <div className="min-w-0">
                     <div className="truncate text-sm font-medium">{r.name}</div>
                     <div className="text-xs text-muted-foreground">
-                      <span className="text-primary font-semibold">{r.suggestedPorts} ports</span> @ {r.suggestedCapacityKw} kW · {r.expectedDailyKwh.toLocaleString()} kWh/day
+                      <span className="text-primary font-semibold">{r.suggestedPorts} ports</span> @ {r.suggestedCapacityKw} kW · ~{r.expectedDailyKwh.toLocaleString()} kWh/day capacity
                     </div>
                   </div>
                   <div className="text-right">

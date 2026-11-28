@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Moon, Sun } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { THEME_STORAGE_KEY } from "@/lib/config";
 
 export function ThemeToggle() {
   const [theme, setTheme] = useState<"light" | "dark">("dark");
@@ -8,7 +9,7 @@ export function ThemeToggle() {
   useEffect(() => {
     // Check initial theme state on client mount
     try {
-      const saved = localStorage.getItem("voltgrid-theme");
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
       const isDark = saved ? saved === "dark" : document.documentElement.classList.contains("dark");
       setTheme(isDark ? "dark" : "light");
       if (isDark) {
@@ -30,11 +31,11 @@ export function ThemeToggle() {
       if (nextTheme === "dark") {
         document.documentElement.classList.add("dark");
         document.documentElement.classList.remove("light");
-        localStorage.setItem("voltgrid-theme", "dark");
+        localStorage.setItem(THEME_STORAGE_KEY, "dark");
       } else {
         document.documentElement.classList.remove("dark");
         document.documentElement.classList.add("light");
-        localStorage.setItem("voltgrid-theme", "light");
+        localStorage.setItem(THEME_STORAGE_KEY, "light");
       }
     } catch {
       // Handle potential storage errors

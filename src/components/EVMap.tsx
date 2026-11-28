@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   MapContainer,
   TileLayer,
@@ -23,6 +23,7 @@ import {
   type Station,
 } from "@/lib/ev-data";
 import { useEVData } from "@/hooks/useEVData";
+import { MAP_COLORS, MAP_CONFIG } from "@/lib/config";
 
 const stationIcon = (color: string) =>
   L.divIcon({
@@ -37,21 +38,33 @@ const stationIcon = (color: string) =>
     popupAnchor: [0, -32],
   });
 
+// Three stable icon instances — creating one per marker on every render is
+// expensive with 1,500+ stations and produces unnecessary Leaflet churn.
+const stationIcons = {
+  online: stationIcon(MAP_COLORS.online),
+  offline: stationIcon(MAP_COLORS.offline),
+  unknown: stationIcon(MAP_COLORS.unknown),
+} as const;
+
 const userIcon = L.divIcon({
   className: "",
-  html: `<div style="position:relative"><div style="width:16px;height:16px;border-radius:50%;background:#38bdf8;border:3px solid white;box-shadow:0 0 0 4px rgba(56,189,248,.35)"></div></div>`,
+  html: `<div style="position:relative"><div style="width:16px;height:16px;border-radius:50%;background:${MAP_COLORS.user};border:3px solid white;box-shadow:0 0 0 4px rgba(56,189,248,.35)"></div></div>`,
   iconSize: [16, 16],
   iconAnchor: [8, 8],
 });
 
 function statusColor(s: Station["status"]) {
-  return s === "online" ? "#5EE6A3" : s === "offline" ? "#F26D6D" : "#FFC857";
+  return s === "online"
+    ? MAP_COLORS.online
+    : s === "offline"
+      ? MAP_COLORS.offline
+      : MAP_COLORS.unknown;
 }
 
 function FlyTo({ pos }: { pos: [number, number] | null }) {
   const map = useMap();
   useEffect(() => {
-    if (pos) map.flyTo(pos, 13, { duration: 0.8 });
+    if (pos) map.flyTo(pos, MAP_CONFIG.flyToZoom, { duration: MAP_CONFIG.flyToDuration });
   }, [pos, map]);
   return null;
 }
@@ -78,13 +91,15 @@ export function EVMap({
 
   const [userPos, setUserPos] = useState<[number, number] | null>(null);
   const [flyTarget, setFlyTarget] = useState<[number, number] | null>(null);
+  const [tileFailures, setTileFailures] = useState(0);
+  const onTileError = useCallback(() => setTileFailures((n) => n + 1), []);
 
   useEffect(() => {
     if (!("geolocation" in navigator)) return;
     navigator.geolocation.getCurrentPosition(
       (p) => setUserPos([p.coords.latitude, p.coords.longitude]),
       () => {},
-      { timeout: 5000 },
+      { timeout: MAP_CONFIG.geolocationTimeoutMs },
     );
   }, []);
 
@@ -102,28 +117,19 @@ export function EVMap({
     <div className="relative h-full w-full overflow-hidden rounded-xl border border-border/60" style={{ height }}>
       <MapContainer
         center={INDIA_CENTER}
-        zoom={5}
+        zoom={MAP_CONFIG.initialZoom}
         scrollWheelZoom
         className="h-full w-full"
         preferCanvas
       >
         <LayersControl position="topright">
-          <LayersControl.BaseLayer checked name="Carto Dark">
+          <LayersControl.BaseLayer checked name="OpenStreetMap">
+            {/* OSM tile policy: use the single canonical host (no a/b/c subdomains), HTTPS only. */}
             <TileLayer
-              attribution='&copy; OpenStreetMap &copy; CARTO'
-              url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-            />
-          </LayersControl.BaseLayer>
-          <LayersControl.BaseLayer name="Carto Light">
-            <TileLayer
-              attribution='&copy; OpenStreetMap &copy; CARTO'
-              url="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png"
-            />
-          </LayersControl.BaseLayer>
-          <LayersControl.BaseLayer name="OpenStreetMap">
-            <TileLayer
-              attribution='&copy; OpenStreetMap contributors'
-              url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+              attribution={MAP_CONFIG.attribution}
+              url={MAP_CONFIG.tileUrl}
+              maxZoom={MAP_CONFIG.maxZoom}
+              eventHandlers={{ tileerror: onTileError }}
             />
           </LayersControl.BaseLayer>
 
@@ -134,11 +140,21 @@ export function EVMap({
                   <CircleMarker
                     key={i}
                     center={[p.lat, p.lng]}
-                    radius={14 + p.intensity * 26}
+                    radius={
+                      MAP_CONFIG.heatmap.baseRadius +
+                      p.intensity * MAP_CONFIG.heatmap.radiusPerIntensity
+                    }
                     pathOptions={{
                       color: "transparent",
-                      fillColor: p.intensity > 0.75 ? "#F26D6D" : p.intensity > 0.4 ? "#FFC857" : "#5EE6A3",
-                      fillOpacity: 0.18 + p.intensity * 0.25,
+                      fillColor:
+                        p.intensity > MAP_CONFIG.heatmap.highThreshold
+                          ? MAP_COLORS.offline
+                          : p.intensity > MAP_CONFIG.heatmap.mediumThreshold
+                            ? MAP_COLORS.unknown
+                            : MAP_COLORS.online,
+                      fillOpacity:
+                        MAP_CONFIG.heatmap.baseOpacity +
+                        p.intensity * MAP_CONFIG.heatmap.opacityPerIntensity,
                     }}
                   />
                 ))}
@@ -147,14 +163,14 @@ export function EVMap({
           )}
 
           {showCoverage && (
-            <LayersControl.Overlay name="Coverage (5km)">
+            <LayersControl.Overlay name={`Coverage (${MAP_CONFIG.coverageRadiusKm}km)`}>
               <LayerGroup>
                 {stations.map((s) => (
                   <Circle
                     key={`c-${s.id}`}
                     center={[s.lat, s.lng]}
-                    radius={5000}
-                    pathOptions={{ color: "#78E9E1", weight: 1, fillOpacity: 0.04 }}
+                    radius={MAP_CONFIG.coverageRadiusM}
+                    pathOptions={{ color: MAP_COLORS.coverage, weight: 1, fillOpacity: 0.04 }}
                   />
                 ))}
               </LayerGroup>
@@ -168,8 +184,13 @@ export function EVMap({
                   <CircleMarker
                     key={r.id}
                     center={[r.lat, r.lng]}
-                    radius={9}
-                    pathOptions={{ color: "#C6F04A", fillColor: "#C6F04A", fillOpacity: 0.85, weight: 2 }}
+                    radius={MAP_CONFIG.recommendationRadius}
+                    pathOptions={{
+                      color: MAP_COLORS.recommendation,
+                      fillColor: MAP_COLORS.recommendation,
+                      fillOpacity: 0.85,
+                      weight: 2,
+                    }}
                   >
                     <Tooltip direction="top" offset={[0, -8]}>
                       <div className="text-xs">
@@ -183,7 +204,7 @@ export function EVMap({
                         <div className="text-muted-foreground">AI recommended site</div>
                         <div>Priority: <b>{r.priority}</b> · Score {r.score}/100</div>
                         <div>Suggested: {r.suggestedPorts} ports · {r.suggestedCapacityKw}kW</div>
-                        <div>Expected: {r.expectedDailyKwh.toLocaleString()} kWh/day</div>
+                        <div>Capacity (est.): {r.expectedDailyKwh.toLocaleString()} kWh/day</div>
                       </div>
                     </Popup>
                   </CircleMarker>
@@ -201,7 +222,7 @@ export function EVMap({
                   <Marker
                     key={s.id}
                     position={[s.lat, s.lng]}
-                    icon={stationIcon("#F26D6D")}
+                    icon={stationIcons[s.status]}
                   >
                     <Popup>
                       <div className="min-w-[240px] space-y-1.5 text-xs">
@@ -249,8 +270,8 @@ export function EVMap({
                 </Marker>
                 <Circle
                   center={userPos}
-                  radius={400}
-                  pathOptions={{ color: "#38bdf8", weight: 1, fillOpacity: 0.08 }}
+                  radius={MAP_CONFIG.userCircleRadiusM}
+                  pathOptions={{ color: MAP_COLORS.user, weight: 1, fillOpacity: 0.08 }}
                 />
               </LayerGroup>
             </LayersControl.Overlay>
@@ -262,7 +283,10 @@ export function EVMap({
 
       <div className="pointer-events-none absolute left-3 top-3 z-[500] flex flex-col gap-2">
         <Badge variant="outline" className="pointer-events-auto border-border/60 bg-card/80 backdrop-blur">
-          <span className="mr-1 inline-block h-2 w-2 rounded-full bg-[#F26D6D]" /> Existing Stations
+          <span
+            className="mr-1 inline-block h-2 w-2 rounded-full"
+            style={{ backgroundColor: MAP_COLORS.offline }}
+          /> Existing Stations
         </Badge>
         {isLoading && (
           <Badge variant="outline" className="pointer-events-auto border-border/60 bg-card/80 backdrop-blur">
@@ -272,6 +296,11 @@ export function EVMap({
         {error && (
           <Badge variant="outline" className="pointer-events-auto border-destructive/60 bg-card/80 text-destructive backdrop-blur">
             Failed to load datasets
+          </Badge>
+        )}
+        {tileFailures > 3 && (
+          <Badge variant="outline" className="pointer-events-auto border-destructive/60 bg-card/80 text-destructive backdrop-blur">
+            Basemap tiles failing — check your connection
           </Badge>
         )}
       </div>

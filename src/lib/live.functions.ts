@@ -2,6 +2,7 @@
 //  - Open-Meteo  : live weather per city (free, no key) → demand modifier
 //  - OpenChargeMap: live station supply for India (requires OPENCHARGEMAP_API_KEY)
 import { createServerFn } from "@tanstack/react-start";
+import { LIVE_CONFIG } from "@/lib/config";
 
 export interface LiveWeather {
   city: string;
@@ -49,8 +50,12 @@ export const getLiveSnapshot = createServerFn({ method: "POST" })
             Number.isFinite(c?.lat) &&
             Number.isFinite(c?.lng),
         )
-        .slice(0, 20)
-        .map((c) => ({ name: c.name.slice(0, 80), lat: c.lat, lng: c.lng })),
+        .slice(0, LIVE_CONFIG.maxCities)
+        .map((c) => ({
+          name: c.name.slice(0, LIVE_CONFIG.maxCityNameLength),
+          lat: c.lat,
+          lng: c.lng,
+        })),
     };
   })
   .handler(async ({ data }): Promise<LiveSnapshot> => {
@@ -70,16 +75,22 @@ export const getLiveSnapshot = createServerFn({ method: "POST" })
 
 async function fetchWeather(cities: CityInput[]): Promise<LiveWeather[]> {
   if (cities.length === 0) return [];
-  const url =
-    "https://api.open-meteo.com/v1/forecast" +
-    `?latitude=${cities.map((c) => c.lat.toFixed(4)).join(",")}` +
-    `&longitude=${cities.map((c) => c.lng.toFixed(4)).join(",")}` +
-    "&current=temperature_2m,precipitation,wind_speed_10m,is_day" +
-    "&timezone=Asia%2FKolkata";
+  const url = new URL(LIVE_CONFIG.weatherUrl);
+  url.search = new URLSearchParams({
+    latitude: cities.map((c) => c.lat.toFixed(4)).join(","),
+    longitude: cities.map((c) => c.lng.toFixed(4)).join(","),
+    current: "temperature_2m,precipitation,wind_speed_10m,is_day",
+    timezone: LIVE_CONFIG.weatherTimezone,
+  }).toString();
 
   try {
-    const res = await fetch(url);
-    if (!res.ok) return [];
+    const res = await fetch(url, {
+      signal: AbortSignal.timeout(LIVE_CONFIG.weatherTimeoutMs),
+    });
+    if (!res.ok) {
+      console.error(`Open-Meteo failed [${res.status}]`);
+      return [];
+    }
     const body = (await res.json()) as unknown;
     const rows = Array.isArray(body) ? body : [body];
     return rows.map((row: any, i: number) => ({
@@ -109,12 +120,16 @@ async function fetchOcmStations(): Promise<{
     };
   }
 
-  const url =
-    "https://api.openchargemap.io/v3/poi/?output=json&countrycode=IN" +
-    "&maxresults=2000&compact=true&verbose=false&opendata=true";
+  const url = new URL(LIVE_CONFIG.ocmUrl);
+  for (const [name, value] of Object.entries(LIVE_CONFIG.ocmParams)) {
+    url.searchParams.set(name, String(value));
+  }
 
   try {
-    const res = await fetch(url, { headers: { "X-API-Key": key } });
+    const res = await fetch(url, {
+      headers: { "X-API-Key": key },
+      signal: AbortSignal.timeout(LIVE_CONFIG.ocmTimeoutMs),
+    });
     if (!res.ok) {
       const text = await res.text();
       console.error(`OpenChargeMap failed [${res.status}]: ${text}`);

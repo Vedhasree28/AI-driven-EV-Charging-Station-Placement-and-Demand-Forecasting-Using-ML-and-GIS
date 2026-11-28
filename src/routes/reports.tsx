@@ -7,7 +7,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/com
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Download, FileText, Cpu, CheckCircle2, TrendingUp, Zap, Building2, BarChart3 } from "lucide-react";
+import { Download, FileText, Cpu, TrendingUp, Zap, Building2, BarChart3 } from "lucide-react";
 import { useEVData } from "@/hooks/useEVData";
 import { toast } from "sonner";
 
@@ -17,7 +17,7 @@ export const Route = createFileRoute("/reports")({
       { title: "Reports & Analytics · VoltGrid India" },
       { name: "description", content: "Accurate reports, machine learning validation, state analytics, and charging network data derived from national EV datasets." },
       { property: "og:title", content: "India EV Reports & Analytics" },
-      { property: "og:description", content: "Comprehensive analytics and XGBoost model outputs from actual India EV project datasets." },
+      { property: "og:description", content: "Comprehensive analytics and live-calibrated model diagnostics from India EV datasets." },
     ],
   }),
   component: Reports,
@@ -126,7 +126,7 @@ function Reports() {
               </CardTitle>
             </div>
             <CardDescription className="text-xs">
-              Supervised gradient-boosted regression trained on 2018–2024 national EV registrations, traffic observation curves, and ambient meteorological variables.
+              XGBoost gradient-boosted trees retrained on the current station, EV registration, and live weather snapshot.
             </CardDescription>
           </div>
           <Badge variant="outline" className="border-primary/40 text-primary">
@@ -139,8 +139,8 @@ function Reports() {
             <div className="rounded-lg border border-border/60 bg-background/50 p-3">
               <div className="text-[11px] text-muted-foreground uppercase">Coefficient of Determination (R²)</div>
               <div className="mt-1 text-2xl font-bold text-primary">{data.modelMetrics.r2Score}</div>
-              <div className="text-[10px] text-emerald-400 flex items-center gap-1 mt-0.5">
-                <CheckCircle2 className="h-3 w-3" /> High explanatory variance
+              <div className="text-[10px] text-muted-foreground mt-0.5">
+                {data.modelMetrics.validationRows} held-out samples
               </div>
             </div>
 
@@ -159,7 +159,7 @@ function Reports() {
             <div className="rounded-lg border border-border/60 bg-background/50 p-3">
               <div className="text-[11px] text-muted-foreground uppercase">Mean Absolute Percentage Error</div>
               <div className="mt-1 text-2xl font-bold text-emerald-400">{data.modelMetrics.mapePct}%</div>
-              <div className="text-[10px] text-muted-foreground mt-0.5">High operational reliability</div>
+              <div className="text-[10px] text-muted-foreground mt-0.5">Mean absolute percentage residual</div>
             </div>
           </div>
 
@@ -183,6 +183,16 @@ function Reports() {
                 </div>
               ))}
             </div>
+          </div>
+
+          <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+            <span>
+              {data.modelMetrics.totalRows} rows · {data.modelMetrics.trainingRows} fit · {data.modelMetrics.validationRows} held out
+            </span>
+            {data.modelMetrics.xgboostVersion && <span>XGBoost {data.modelMetrics.xgboostVersion}</span>}
+            {data.modelMetrics.trainedAt && (
+              <span>Trained {data.modelMetrics.trainedAt.slice(0, 16).replace("T", " ")} UTC</span>
+            )}
           </div>
         </CardContent>
       </Card>
@@ -236,7 +246,7 @@ function Reports() {
           </CardContent>
         </Card>
 
-        {/* Stations by State (Cleaned 28 States) */}
+        {/* Stations by State (normalised from live station data) */}
         <Card className="border-border/60 bg-card/60">
           <CardHeader className="flex-row items-center justify-between pb-2">
             <div>
@@ -247,7 +257,7 @@ function Reports() {
                 Cleaned distribution across 28 Indian States & Union Territories (Top 14 shown)
               </CardDescription>
             </div>
-            <Badge variant="outline">28 States Normalized</Badge>
+            <Badge variant="outline">{data.kpis.statesCovered} States Normalized</Badge>
           </CardHeader>
           <CardContent className="h-80">
             <ResponsiveContainer>
@@ -353,7 +363,7 @@ function Reports() {
                 Full comparative metrics for all 28 covered States and Union Territories
               </CardDescription>
             </div>
-            <Badge variant="outline">28 States & UTs</Badge>
+            <Badge variant="outline">{data.kpis.statesCovered} States & UTs</Badge>
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
